@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>窄带网关温度监看</title>
+<style>
+  :root { --bg:#0f1720; --card:#1a2430; --line:#2b3a4a; --fg:#dbe7f3; --dim:#8ba0b5;
+          --ok:#34d399; --warn:#fbbf24; --err:#f87171; --acc:#38bdf8; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font-family:"PingFang SC","Microsoft YaHei",system-ui,sans-serif; }
+  header { padding:14px 22px; border-bottom:1px solid var(--line); display:flex;
+           align-items:baseline; gap:14px; flex-wrap:wrap; }
+  header h1 { font-size:18px; margin:0; }
+  header .sub { color:var(--dim); font-size:13px; }
+  main { display:grid; gap:16px; padding:18px 22px; max-width:1180px;
+         grid-template-columns:repeat(auto-fit,minmax(330px,1fr)); }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px;
+            padding:16px 18px; }
+  h2 { font-size:14px; margin:0 0 12px; color:var(--dim); font-weight:600;
+       letter-spacing:.05em; }
+  select,input,button { font:inherit; border-radius:6px; border:1px solid var(--line);
+            background:#101a26; color:var(--fg); padding:7px 10px; }
+  button { cursor:pointer; background:#173042; border-color:#28536e; }
+  button:hover:not(:disabled) { background:#1d3f55; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  button.primary { background:#0c4a6e; border-color:#0369a1; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:8px 0; }
+  .badge { display:inline-block; padding:2px 10px; border-radius:999px; font-size:12px;
+           border:1px solid var(--line); color:var(--dim); }
+  .badge.on { color:var(--ok); border-color:var(--ok); }
+  .badge.idle { color:var(--warn); border-color:var(--warn); }
+  #banner { display:none; background:#3a1d1d; border:1px solid var(--err); color:#fecaca;
+            padding:10px 14px; border-radius:8px; margin:0 22px; }
+  .temp-big { font-size:56px; font-weight:700; line-height:1.1; }
+  .temp-big small { font-size:20px; color:var(--dim); font-weight:400; }
+  .kv { display:grid; grid-template-columns:auto 1fr; gap:4px 14px; font-size:13px; }
+  .kv dt { color:var(--dim); } .kv dd { margin:0; font-variant-numeric:tabular-nums; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--dim); font-weight:600; }
+  #log { list-style:none; margin:0; padding:0; max-height:220px; overflow-y:auto;
+         font-size:12px; font-family:ui-monospace,Consolas,monospace; }
+  #log li { padding:3px 0; border-bottom:1px dashed #22303f; color:var(--dim); }
+  #log li b { color:var(--fg); font-weight:600; }
+  .hint { font-size:12px; color:var(--dim); margin-top:8px; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%;
+         background:var(--err); margin-right:6px; }
+  .dot.up { background:var(--ok); }
+</style>
+</head>
+<body>
+<header>
+  <h1>窄带网关温度监看</h1>
+  <span class="sub">FastAPI + CoAP(Observe/UDP) · 单上游订阅共享</span>
+  <span class="sub" id="conn"><span class="dot" id="connDot"></span><span id="connText">连接中…</span></span>
+</header>
+<div id="banner"></div>
+<main>
+  <section>
+    <h2>监看控制</h2>
+    <div class="row">
+      <label>探头 <select id="probeSel"></select></label>
+      <button id="startBtn" class="primary">开始监看</button>
+      <button id="stopBtn" disabled>停止监看</button>
+    </div>
+    <dl class="kv">
+      <dt>本窗口</dt><dd id="meState">未监看</dd>
+      <dt>网关订阅</dt><dd id="gwSub">无</dd>
+      <dt>监看窗口数</dt><dd id="gwWatchers">0</dd>
+      <dt>空闲注销</dt><dd id="gwIdle">—</dd>
+    </dl>
+    <div class="hint">网关只容纳一条上游订阅:同探头窗口共享;有窗口在看时,另一探头的请求会被拒绝(占用)。最后一路停看后订阅最多保留 <span id="idleTimeout">3</span> 秒。</div>
+  </section>
+
+  <section>
+    <h2>温度</h2>
+    <div class="temp-big"><span id="tempVal">—</span><small> ℃</small></div>
+    <dl class="kv" style="margin-top:10px">
+      <dt>探头</dt><dd id="tempProbe">—</dd>
+      <dt>订阅代数</dt><dd id="tempGen">—</dd>
+      <dt>通知序号</dt><dd id="tempSeq">—</dd>
+      <dt>探头时间</dt><dd id="tempTs">—</dd>
+      <dt>接收时间</dt><dd id="tempRecv">—</dd>
+    </dl>
+  </section>
+
+  <section>
+    <h2>探头控制(经网关 CoAP 转发)</h2>
+    <div class="row">
+      <label>探头 <select id="ctlProbe"></select></label>
+      <label>温度 <input id="ctlTemp" type="number" step="0.1" style="width:90px"> ℃</label>
+    </div>
+    <div class="row">
+      <label>延迟 <input id="ctlDelay" type="number" step="0.5" min="0" style="width:70px"> 秒</label>
+      <button id="ctlSetTemp">更新温度</button>
+      <button id="ctlArmDelay">仅预置延迟</button>
+    </div>
+    <div class="hint">「更新温度」:若延迟&gt;0,该条通知推迟相应秒数发出(一次性);「仅预置延迟」:下一条通知(无论何时触发)将被延迟。</div>
+  </section>
+
+  <section>
+    <h2>探头侧订阅统计(每秒刷新)</h2>
+    <table>
+      <thead><tr><th>探头</th><th>在用订阅数</th><th>累计建立次数</th><th>当前温度</th><th>延迟预置</th></tr></thead>
+      <tbody id="probeStats"></tbody>
+    </table>
+  </section>
+
+  <section style="grid-column:1/-1">
+    <h2>消息日志</h2>
+    <ul id="log"></ul>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const S = { ws:null, watching:false, probe:null, probes:[], bannerTimer:null };
+
+function fmt(t){ return new Date(t*1000).toLocaleTimeString('zh-CN',{hour12:false}); }
+function logLine(html){
+  const li = document.createElement('li');
+  li.innerHTML = `${fmt(Date.now()/1000)} ${html}`;
+  const el = $('log');
+  el.prepend(li);
+  while (el.children.length > 120) el.removeChild(el.lastChild);
+}
+function showBanner(text, ms=6000){
+  const b = $('banner');
+  b.textContent = text; b.style.display = 'block';
+  clearTimeout(S.bannerTimer);
+  S.bannerTimer = setTimeout(()=> b.style.display='none', ms);
+}
+
+function renderControls(){
+  $('startBtn').disabled = S.watching;
+  $('stopBtn').disabled = !S.watching;
+  $('probeSel').disabled = S.watching;
+  $('meState').textContent = S.watching ? `监看 ${S.probe} 中` : '未监看';
+}
+
+function renderGateway(g){
+  $('gwSub').textContent = g.subscription
+    ? `${g.subscription.probe} (第 ${g.subscription.gen} 代)` : '无';
+  $('gwWatchers').textContent = g.watchers;
+  $('gwIdle').textContent = g.idle_in != null
+    ? `${g.idle_in.toFixed(1)} 秒后注销` : '—';
+  $('idleTimeout').textContent = g.idle_timeout;
+  if (g.probes && g.probes.length && !S.probes.length){
+    S.probes = g.probes;
+    for (const sel of [$('probeSel'), $('ctlProbe')]){
+      sel.innerHTML = '';
+      for (const p of S.probes){
+        const o = document.createElement('option');
+        o.value = o.textContent = p;
+        sel.appendChild(o);
+      }
+    }
+  }
+}
+
+function handleMessage(m){
+  if (m.type === 'temperature'){
+    $('tempVal').textContent = Number(m.temperature).toFixed(1);
+    $('tempProbe').textContent = m.probe;
+    $('tempGen').textContent = `第 ${m.gen} 代`;
+    $('tempSeq').textContent = m.seq;
+    $('tempTs').textContent = fmt(m.ts);
+    $('tempRecv').textContent = fmt(m.received_at);
+    logLine(`通知 <b>${m.probe}</b> = <b>${Number(m.temperature).toFixed(1)}℃</b> (第${m.gen}代订阅, #${m.seq})`);
+  } else if (m.type === 'status'){
+    renderGateway(m.gateway);
+  } else if (m.type === 'started'){
+    S.watching = true; S.probe = m.probe;
+    renderControls();
+    logLine(`开始监看 <b>${m.probe}</b>(订阅第 ${m.gen} 代)`);
+  } else if (m.type === 'stopped'){
+    S.watching = false; S.probe = null;
+    renderControls();
+    logLine('已停止监看');
+  } else if (m.type === 'error'){
+    logLine(`<b>错误</b>:${m.message}`);
+    if (m.reason === 'busy') showBanner('占用:' + m.message);
+    else showBanner(m.message);
+  }
+}
+
+function connect(){
+  const ws = new WebSocket(`ws://${location.host}/ws`);
+  S.ws = ws;
+  ws.onopen = () => {
+    $('connDot').className = 'dot up';
+    $('connText').textContent = '已连接网关';
+  };
+  ws.onclose = () => {
+    $('connDot').className = 'dot';
+    $('connText').textContent = '连接断开,重连中…';
+    S.watching = false; renderControls();
+    setTimeout(connect, 1500);
+  };
+  ws.onmessage = ev => handleMessage(JSON.parse(ev.data));
+}
+
+$('startBtn').onclick = () => {
+  const probe = $('probeSel').value;
+  if (S.ws && S.ws.readyState === 1)
+    S.ws.send(JSON.stringify({action:'start', probe}));
+};
+$('stopBtn').onclick = () => {
+  if (S.ws && S.ws.readyState === 1)
+    S.ws.send(JSON.stringify({action:'stop'}));
+};
+
+async function sendControl(body){
+  try {
+    const r = await fetch('/api/control', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)});
+    const j = await r.json();
+    if (r.ok) logLine(`控制 <b>${body.probe}</b> ${JSON.stringify(body)} → ${j.code}`);
+    else showBanner(j.detail || '控制失败');
+  } catch(e){ showBanner('控制请求失败:' + e); }
+}
+$('ctlSetTemp').onclick = () => {
+  const t = parseFloat($('ctlTemp').value);
+  if (isNaN(t)) return showBanner('请输入温度值');
+  const d = parseFloat($('ctlDelay').value);
+  const body = {probe:$('ctlProbe').value, temperature:t};
+  if (!isNaN(d) && d > 0) body.delay_next = d;
+  sendControl(body);
+};
+$('ctlArmDelay').onclick = () => {
+  const d = parseFloat($('ctlDelay').value);
+  if (isNaN(d) || d <= 0) return showBanner('请输入延迟秒数');
+  sendControl({probe:$('ctlProbe').value, delay_next:d});
+};
+
+async function pollStats(){
+  try {
+    const r = await fetch('/api/stats');
+    const s = await r.json();
+    renderGateway(s.gateway);
+    const tb = $('probeStats');
+    tb.innerHTML = '';
+    for (const name of s.gateway.probes){
+      const p = s.probes[name] || {};
+      const tr = document.createElement('tr');
+      tr.innerHTML = p.error
+        ? `<td>${name}</td><td colspan="4">不可达:${p.error}</td>`
+        : `<td>${name}</td><td>${p.active_subscriptions}</td>` +
+          `<td>${p.cumulative_subscriptions}</td>` +
+          `<td>${Number(p.temperature).toFixed(1)} ℃</td>` +
+          `<td>${p.delay_next > 0 ? p.delay_next + ' 秒' : '—'}</td>`;
+      tb.appendChild(tr);
+    }
+  } catch(e) { /* 网关未就绪 */ }
+}
+
+renderControls();
+connect();
+pollStats();
+setInterval(pollStats, 1000);
+</script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+services:
+  probe1:
+    build: ./probe
+    environment:
+      PROBE_NAME: probe1
+      INITIAL_TEMP: "21.5"
+      COAP_PORT: "5683"
+    expose:
+      - "5683/udp"
+
+  probe2:
+    build: ./probe
+    environment:
+      PROBE_NAME: probe2
+      INITIAL_TEMP: "24.0"
+      COAP_PORT: "5683"
+    expose:
+      - "5683/udp"
+
+  gateway:
+    build: ./gateway
+    ports:
+      - "8000:8000"
+    environment:
+      PROBES: "probe1=probe1:5683;probe2=probe2:5683"
+      IDLE_TIMEOUT: "3"
+    depends_on:
+      - probe1
+      - probe2
