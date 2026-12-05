@@ -12,6 +12,10 @@
   6. 空闲保留期间请求另一探头 → 先退空闲订阅再接新订阅
   7. 延迟一条通知(一次性)
   8. 重新订阅后只用新订阅的通知(代数隔离),累计建立次数递增
+  9. 注销被延迟时:名额仍被原探头占着,换看排队等待,反复点开始也不能
+     跳过确认;全程两探头订阅总数 ≤ 1;探头恢复后自动开始,无需重启网关
+ 10. 等待中的窗口关闭:旧订阅仍被注销到底,且不替它开新订阅
+ 11. 恢复后立即可监看;同探头窗口仍共享一条订阅
 """
 import asyncio
 import contextlib
@@ -55,6 +59,7 @@ class Window:
         self.temps = []     # temperature 消息
         self.errors = []    # error 消息
         self.started = []   # started 消息
+        self.waiting = []   # waiting 消息(排队等名额)
         self.stopped = 0
 
     async def connect(self):
@@ -72,6 +77,8 @@ class Window:
                     self.errors.append(msg)
                 elif t == "started":
                     self.started.append(msg)
+                elif t == "waiting":
+                    self.waiting.append(msg)
                 elif t == "stopped":
                     self.stopped += 1
         except websockets.ConnectionClosed:
@@ -109,15 +116,21 @@ async def set_temp(client, probe, temp, delay=None):
     return r.status_code == 200
 
 
+async def arm_dereg_mute(client, probe, seconds):
+    """预置注销屏蔽:接下来 seconds 秒内,探头丢弃所有注销报文。"""
+    r = await client.post(f"{BASE}/api/control",
+                          json={"probe": probe, "dereg_mute": seconds}, timeout=5)
+    return r.status_code == 200
+
+
 async def main():
     async with httpx.AsyncClient() as client:
         # 0. 等待网关就绪
-        ok = await until(lambda: False, 0)  # noqa: keep structure
         ready = False
         for _ in range(60):
             try:
                 s = await stats(client)
-                if not s["gateway"]["subscription"]:
+                if not s["gateway"]["subscription"] and not s["gateway"]["releasing"]:
                     ready = True
                     break
             except Exception:
@@ -264,6 +277,134 @@ async def main():
               s["probes"]["probe1"]["active_subscriptions"] == 0
               and s["probes"]["probe2"]["active_subscriptions"] == 0,
               json.dumps(s["probes"]))
+
+        # 9. 注销被延迟时的换看流程(核心修复)
+        w7 = Window("w7")
+        await w7.connect()
+        await w7.start("probe1")
+        await until(lambda: len(w7.started) == 1, 3)
+        await until(lambda: len(w7.temps) >= 1, 3)
+
+        # 预置 probe1 注销屏蔽 6 秒:模拟窄带上行丢包,探头迟迟收不到注销
+        await arm_dereg_mute(client, "probe1", 6.0)
+
+        # 全程采样:两探头订阅总数任何时候都不应超过 1
+        totals = []
+        sampling = True
+
+        async def sample_totals():
+            while sampling:
+                try:
+                    st = await stats(client)
+                    totals.append(sum(st["probes"][p].get("active_subscriptions", 0)
+                                      for p in ("probe1", "probe2")))
+                except Exception:
+                    pass
+                await asyncio.sleep(0.4)
+
+        sampler = asyncio.create_task(sample_totals())
+
+        await w7.stop()
+        await until(lambda: w7.stopped == 1, 3)
+        await asyncio.sleep(IDLE_TIMEOUT + 0.5)  # 空闲计时结束 → 发起注销但被丢弃
+        s = await stats(client)
+        check("注销被延迟:网关显示释放中,名额仍被 probe1 占着",
+              s["gateway"]["subscription"] is None
+              and s["gateway"]["releasing"] is not None
+              and s["gateway"]["releasing"]["probe"] == "probe1",
+              json.dumps(s["gateway"]))
+        check("确认前探头1在用订阅仍为 1",
+              s["probes"]["probe1"]["active_subscriptions"] == 1,
+              json.dumps(s["probes"]["probe1"]))
+
+        # 改看 probe2:反复点开始也不能跳过确认
+        w8 = Window("w8")
+        await w8.connect()
+        for _ in range(3):
+            await w8.start("probe2")
+            await asyncio.sleep(0.2)
+        await asyncio.sleep(0.8)
+        check("反复点开始仍等待:未 started,waiting 显示 probe1 占名额",
+              not w8.started
+              and any(m.get("holding") == "probe1" for m in w8.waiting),
+              json.dumps({"started": w8.started, "waiting": w8.waiting}))
+        s = await stats(client)
+        check("确认前不建立新订阅:探头2在用=0,探头1在用=1",
+              s["probes"]["probe2"]["active_subscriptions"] == 0
+              and s["probes"]["probe1"]["active_subscriptions"] == 1,
+              json.dumps(s["probes"]))
+        check("网关状态显示 1 个窗口在等待,名额被 probe1 占着",
+              s["gateway"]["pending"] == 1
+              and s["gateway"]["releasing"] is not None
+              and s["gateway"]["releasing"]["probe"] == "probe1",
+              json.dumps(s["gateway"]))
+
+        # 屏蔽期满 → 注销确认 → 排队请求自动开始(无需重启网关)
+        got_started = await until(lambda: len(w8.started) == 1, 10)
+        check("探头恢复收注销后,等待中的监看自动开始", got_started)
+        s = await stats(client)
+        check("确认后:探头1在用=0,探头2在用=1",
+              s["probes"]["probe1"]["active_subscriptions"] == 0
+              and s["probes"]["probe2"]["active_subscriptions"] == 1,
+              json.dumps(s["probes"]))
+        check("w8 收到 probe2 温度", await until(lambda: len(w8.temps) >= 1, 3))
+        sampling = False
+        await sampler
+        check("全程两探头订阅总数 ≤ 1(单订阅约束)",
+              bool(totals) and max(totals) <= 1,
+              f"max={max(totals) if totals else 'n/a'}")
+
+        # 10. 等待中的窗口关闭:旧订阅仍清理到底,不替它开新订阅
+        await arm_dereg_mute(client, "probe2", 6.0)
+        await w8.stop()
+        await until(lambda: w8.stopped == 1, 3)
+        w9 = Window("w9")
+        await w9.connect()
+        await w9.start("probe1")  # 空闲保留期内换看 → 排队等注销确认
+        got_waiting = await until(lambda: len(w9.waiting) >= 1, 3)
+        check("换看请求进入等待(注销被屏蔽)", got_waiting,
+              json.dumps(w9.errors))
+        await w9.close()          # 等待中的窗口关掉
+        await asyncio.sleep(8.0)  # 屏蔽 6s + 重试间隔,足够完成确认
+        s = await stats(client)
+        check("等待窗口关闭后:旧订阅仍被注销(探头2在用=0)",
+              s["probes"]["probe2"]["active_subscriptions"] == 0,
+              json.dumps(s["probes"]))
+        check("不替已关闭窗口开新订阅:探头1在用=0,网关无订阅无等待",
+              s["probes"]["probe1"]["active_subscriptions"] == 0
+              and s["gateway"]["subscription"] is None
+              and s["gateway"]["releasing"] is None
+              and s["gateway"]["pending"] == 0,
+              json.dumps(s))
+        await w8.close()
+
+        # 11. 恢复后无需重启即可监看;同探头窗口仍共享一条订阅
+        w10 = Window("w10")
+        await w10.connect()
+        await w10.start("probe1")
+        ok10 = await until(lambda: len(w10.started) == 1, 3)
+        w11 = Window("w11")
+        await w11.connect()
+        await w11.start("probe1")
+        ok11 = await until(lambda: len(w11.started) == 1, 3)
+        s = await stats(client)
+        check("恢复后可立即监看:两窗口共享,探头1在用=1",
+              ok10 and ok11
+              and s["probes"]["probe1"]["active_subscriptions"] == 1,
+              json.dumps(s["probes"]["probe1"]))
+        await set_temp(client, "probe1", 33.3)
+        check("两窗口都收到 33.3",
+              await until(lambda: w10.has_temp(33.3) and w11.has_temp(33.3), 3))
+        await w10.close()
+        await w11.close()
+        await asyncio.sleep(IDLE_TIMEOUT + 2.0)
+        s = await stats(client)
+        check("收尾:两探头在用订阅均为 0,网关无订阅",
+              s["probes"]["probe1"]["active_subscriptions"] == 0
+              and s["probes"]["probe2"]["active_subscriptions"] == 0
+              and s["gateway"]["subscription"] is None
+              and s["gateway"]["releasing"] is None,
+              json.dumps(s))
 
 
 if __name__ == "__main__":
